@@ -207,14 +207,37 @@ local function draw_span(qbuf, span, file)
   return top
 end
 
--- What a header says: arrow, name, folder and line counts.
-local function title(src, file, open)
-  local path = vim.fn.fnamemodify(api.nvim_buf_get_name(src), ":~:.")
+local BOXES = { staged = "[x] ", partial = "[~] ", unstaged = "[ ] ", conflict = "[!] " }
+
+---The stage checkbox of a file, or nil when it has nothing to commit.
+---@param view mbgit.View
+---@param path string
+---@param src integer?
+---@return string? text, string? hl_group
+function M.checkbox(view, path, src)
+  local stage = view.stages[path]
+  -- Unsaved edits can't be staged yet, so the file isn't fully staged.
+  if stage == "staged" and src and vim.bo[src].modified then
+    stage = "partial"
+  end
+  local hl = (stage == "staged" and "MultibufferGitAdded") or (stage == "conflict" and "MultibufferGitRemoved")
+  return BOXES[stage], hl or "MultibufferGitDir"
+end
+
+-- What a header says: arrow, checkbox, name, folder and line counts.
+local function title(view, src, open)
+  local file = view.files[src]
+  local full = api.nvim_buf_get_name(src)
+  local path = vim.fn.fnamemodify(full, ":~:.")
   local folder = vim.fs.dirname(path)
   local line = {
     { open and "▾ " or "▸ ", "MultibufferGitDir" },
     { vim.fs.basename(path), "MultibufferGitFile" },
   }
+  local box, box_hl = M.checkbox(view, full, src)
+  if box then
+    table.insert(line, 2, { box, box_hl })
+  end
   if folder ~= "." then
     line[#line + 1] = { "  " .. folder .. "/", "MultibufferGitDir" }
   end
@@ -261,16 +284,16 @@ local function draw_headers(qbuf, spans, view, tops)
         if prev then
           virt[1] = { { "" } }
         end
-        titles[span.q_start] = title(src, view.files[src], false)
+        titles[span.q_start] = title(view, src, false)
         if header then
           -- Neovim draws this over a closed fold as well, so the arrow has to follow the fold.
-          mark.virt_text = title(src, view.files[src], not view.collapsed[src])
+          mark.virt_text = title(view, src, not view.collapsed[src])
           mark.virt_text_pos = "overlay"
           mark.hl_mode = "combine"
           mark.line_hl_group = "MultibufferGitHeader"
         else
           -- The header row was deleted along with some text. Undo brings it back.
-          virt[#virt + 1] = title(src, view.files[src], true)
+          virt[#virt + 1] = title(view, src, true)
         end
       elseif not prev_header then
         virt[1] = { { ("─"):rep(vim.o.columns), "MultibufferGitDivider" } }

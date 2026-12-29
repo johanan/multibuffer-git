@@ -164,7 +164,8 @@ end
 ---@param qbuf integer
 ---@param view mbgit.View
 ---@param redraw fun()
-function M.set_keys(qbuf, view, redraw)
+---@param toggle_stage fun(path: string, src: integer?)
+function M.set_keys(qbuf, view, redraw, toggle_stage)
   local buffer = require("quilt.buffer")
 
   -- The file under the cursor, and whether the cursor is on its header or on the closed fold that stands for it.
@@ -223,6 +224,13 @@ function M.set_keys(qbuf, view, redraw)
   map("zR", "open every file", function()
     view.collapsed = {}
     apply()
+  end)
+
+  map("gs", "stage or unstage this file", function()
+    local s = here()
+    if s then
+      toggle_stage(api.nvim_buf_get_name(s.src), s.src)
+    end
   end)
 
   local function go(row)

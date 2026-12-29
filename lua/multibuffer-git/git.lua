@@ -72,6 +72,71 @@ function M.status(cwd, ref, cb)
   end))
 end
 
+---@alias mbgit.Stage "staged"|"partial"|"unstaged"|"conflict"
+
+---How much of each uncommitted file is staged, by absolute path.
+---@param cwd string
+---@param cb fun(stages: table<string, mbgit.Stage>)
+function M.stages(cwd, cb)
+  vim.system({ "git", "rev-parse", "--show-toplevel" }, { cwd = cwd }, vim.schedule_wrap(function(top)
+    if top.code ~= 0 then
+      return cb({})
+    end
+    local root = top.stdout:gsub("\n$", "")
+    local cmd = { "git", "--no-optional-locks", "status", "--porcelain=v2", "-z", "--no-renames", "-uall" }
+    vim.system(cmd, { cwd = root }, vim.schedule_wrap(function(res)
+      local out = {}
+      for _, entry in ipairs(vim.split(res.code == 0 and res.stdout or "", "\0", { plain = true, trimempty = true })) do
+        local kind = entry:sub(1, 1)
+        if kind == "?" then
+          out[vim.fs.joinpath(root, entry:sub(3))] = "unstaged"
+        elseif kind == "u" then
+          -- u XY sub m1 m2 m3 mW h1 h2 h3 path
+          out[vim.fs.joinpath(root, entry:match("^" .. ("%S+ "):rep(10) .. "(.*)$"))] = "conflict"
+        elseif kind == "1" then
+          -- 1 XY sub mH mI mW hH hI path
+          local x, y = entry:sub(3, 3), entry:sub(4, 4)
+          out[vim.fs.joinpath(root, entry:match("^" .. ("%S+ "):rep(8) .. "(.*)$"))] = x == "." and "unstaged"
+            or y == "." and "staged"
+            or "partial"
+        end
+      end
+      cb(out)
+    end))
+  end))
+end
+
+local index_busy, index_jobs = false, {}
+
+local function next_index_job()
+  if not index_busy and #index_jobs > 0 then
+    index_busy = true
+    table.remove(index_jobs, 1)()
+  end
+end
+
+---Stage or unstage a whole file. One at a time, because git locks the index.
+---@param path string absolute
+---@param stage boolean
+---@param cb fun(err: string?)
+function M.set_staged(path, stage, cb)
+  index_jobs[#index_jobs + 1] = function()
+    local cmd = { "git", "--literal-pathspecs" }
+    vim.list_extend(cmd, stage and { "add", "-A", "--", path } or { "reset", "-q", "--", path })
+    -- The folder of a deleted file may be gone too.
+    local dir = vim.fs.dirname(path)
+    while not vim.uv.fs_stat(dir) do
+      dir = vim.fs.dirname(dir)
+    end
+    vim.system(cmd, { cwd = dir }, vim.schedule_wrap(function(res)
+      index_busy = false
+      next_index_job()
+      cb(res.code ~= 0 and vim.trim(res.stderr or "git failed") or nil)
+    end))
+  end
+  next_index_job()
+end
+
 local MAX_UNTRACKED = 50
 local MAX_BYTES = 512 * 1024
 

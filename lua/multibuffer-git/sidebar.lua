@@ -3,7 +3,9 @@ local api = vim.api
 local M = {}
 
 local ns = api.nvim_create_namespace("multibuffer-git.sidebar")
-local WIDTH = 36
+local render = require("multibuffer-git.render")
+
+local WIDTH = 40
 local STATUS_HL = { A = "Added", ["?"] = "Added", D = "Removed" }
 
 local function is_open(view)
@@ -63,11 +65,14 @@ function M.draw(qbuf, view)
   end
   local bar = view.sidebar
   bar.items = items(view)
-  local lines, marks = {}, {}
+  local lines, marks, staged = {}, {}, 0
   for i, item in ipairs(bar.items) do
     local name = vim.fs.basename(item.path)
     local folder = vim.fs.dirname(vim.fn.fnamemodify(item.path, ":~:."))
-    lines[i] = (" %s %s%s"):format(item.status, name, folder ~= "." and "  " .. folder .. "/" or "")
+    local box, box_hl = render.checkbox(view, item.path, item.src)
+    box = box or "    "
+    staged = staged + (box == "[x] " and 1 or 0)
+    lines[i] = (" %s%s %s%s"):format(box, item.status, name, folder ~= "." and "  " .. folder .. "/" or "")
     local added, removed = 0, 0
     for _, h in ipairs(item.src and view.files[item.src] and view.files[item.src].hunks or {}) do
       added, removed = added + h.new_count, removed + h.old_count
@@ -79,21 +84,22 @@ function M.draw(qbuf, view)
     if removed > 0 then
       counts[#counts + 1] = { " -" .. removed, "MultibufferGitRemoved" }
     end
-    marks[i] = { status = item.status, name_end = 3 + #name, counts = counts }
+    marks[i] = { status = item.status, box_hl = box_hl, name_end = 7 + #name, counts = counts }
   end
   vim.bo[bar.buf].modifiable = true
   api.nvim_buf_set_lines(bar.buf, 0, -1, false, lines)
   vim.bo[bar.buf].modifiable = false
   api.nvim_buf_clear_namespace(bar.buf, ns, 0, -1)
   for i, m in ipairs(marks) do
-    api.nvim_buf_set_extmark(bar.buf, ns, i - 1, 1, { end_col = 2, hl_group = STATUS_HL[m.status] or "Changed" })
+    api.nvim_buf_set_extmark(bar.buf, ns, i - 1, 1, { end_col = 4, hl_group = m.box_hl })
+    api.nvim_buf_set_extmark(bar.buf, ns, i - 1, 5, { end_col = 6, hl_group = STATUS_HL[m.status] or "Changed" })
     api.nvim_buf_set_extmark(bar.buf, ns, i - 1, m.name_end, { end_col = #lines[i], hl_group = "MultibufferGitDir" })
     if #m.counts > 0 then
       api.nvim_buf_set_extmark(bar.buf, ns, i - 1, 0, { virt_text = m.counts, virt_text_pos = "right_align" })
     end
   end
   local ref = view.ref == "" and "index" or view.ref
-  vim.wo[bar.win][0].winbar = (" %d changed since %s"):format(#lines, (ref:gsub("%%", "%%%%")))
+  vim.wo[bar.win][0].winbar = (" %d changed since %s, %d staged"):format(#lines, (ref:gsub("%%", "%%%%")), staged)
   M.follow(qbuf, view)
 end
 
@@ -158,7 +164,8 @@ end
 ---@param qbuf integer
 ---@param view mbgit.View
 ---@param show fun(section: mbgit.Section) puts the cursor on a file in the current window
-function M.open(qbuf, view, show)
+---@param toggle_stage fun(path: string, src: integer?)
+function M.open(qbuf, view, show, toggle_stage)
   if is_open(view) then
     return
   end
@@ -182,6 +189,14 @@ function M.open(qbuf, view, show)
   end
   map("<CR>", "go to this file", go)
   map("<2-LeftMouse>", "go to this file", go)
+  local function stage()
+    local item = view.sidebar.items[api.nvim_win_get_cursor(0)[1]]
+    if item then
+      toggle_stage(item.path, item.src)
+    end
+  end
+  map("s", "stage or unstage this file", stage)
+  map("gs", "stage or unstage this file", stage)
   map("q", "close the file list", function()
     M.close(view)
   end)
@@ -204,11 +219,11 @@ function M.open(qbuf, view, show)
   M.draw(qbuf, view)
 end
 
-function M.toggle(qbuf, view, show)
+function M.toggle(qbuf, view, show, toggle_stage)
   if is_open(view) then
     M.close(view)
   else
-    M.open(qbuf, view, show)
+    M.open(qbuf, view, show, toggle_stage)
   end
 end
 
