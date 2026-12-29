@@ -165,7 +165,8 @@ end
 ---@param view mbgit.View
 ---@param redraw fun()
 ---@param toggle_stage fun(path: string, src: integer?)
-function M.set_keys(qbuf, view, redraw, toggle_stage)
+---@param toggle_chunk fun(src: integer, row: integer)
+function M.set_keys(qbuf, view, redraw, toggle_stage, toggle_chunk)
   local buffer = require("quilt.buffer")
 
   -- The file under the cursor, and whether the cursor is on its header or on the closed fold that stands for it.
@@ -226,10 +227,15 @@ function M.set_keys(qbuf, view, redraw, toggle_stage)
     apply()
   end)
 
-  map("gs", "stage or unstage this file", function()
-    local s = here()
-    if s then
+  map("gs", "stage or unstage this chunk, or the file on its name", function()
+    local s, on_name = here()
+    if s and on_name then
       toggle_stage(api.nvim_buf_get_name(s.src), s.src)
+    elseif s then
+      local span, row = buffer.get(qbuf).model:locate(vim.fn.line(".") - 1)
+      if span then
+        toggle_chunk(span.src, row)
+      end
     end
   end)
 
@@ -237,6 +243,23 @@ function M.set_keys(qbuf, view, redraw, toggle_stage)
     vim.cmd("normal! m'")
     api.nvim_win_set_cursor(0, { row + 1, 0 })
   end
+  local function to_chunk(dir)
+    return function()
+      local lnum = vim.fn.line(".")
+      local from, to = 1, #view.chunks
+      if dir < 0 then
+        from, to = to, from
+      end
+      for i = from, to, dir do
+        local row = view.chunks[i]
+        if (row + 1 - lnum) * dir > 0 and vim.fn.foldclosed(row + 1) == -1 then
+          return go(row)
+        end
+      end
+    end
+  end
+  map("]c", "next chunk", to_chunk(1))
+  map("[c", "previous chunk", to_chunk(-1))
   map("]]", "next file", function()
     local _, _, _, i = here()
     local s = i and view.sections[i + 1]

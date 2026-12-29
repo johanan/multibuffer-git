@@ -76,16 +76,17 @@ end
 
 ---How much of each uncommitted file is staged, by absolute path.
 ---@param cwd string
----@param cb fun(stages: table<string, mbgit.Stage>)
+---@param cb fun(stages: table<string, mbgit.Stage>, versions: table<string, string>) versions change whenever HEAD's
+---or the index's copy of the file does
 function M.stages(cwd, cb)
   vim.system({ "git", "rev-parse", "--show-toplevel" }, { cwd = cwd }, vim.schedule_wrap(function(top)
     if top.code ~= 0 then
-      return cb({})
+      return cb({}, {})
     end
     local root = top.stdout:gsub("\n$", "")
     local cmd = { "git", "--no-optional-locks", "status", "--porcelain=v2", "-z", "--no-renames", "-uall" }
     vim.system(cmd, { cwd = root }, vim.schedule_wrap(function(res)
-      local out = {}
+      local out, versions = {}, {}
       for _, entry in ipairs(vim.split(res.code == 0 and res.stdout or "", "\0", { plain = true, trimempty = true })) do
         local kind = entry:sub(1, 1)
         if kind == "?" then
@@ -96,12 +97,14 @@ function M.stages(cwd, cb)
         elseif kind == "1" then
           -- 1 XY sub mH mI mW hH hI path
           local x, y = entry:sub(3, 3), entry:sub(4, 4)
-          out[vim.fs.joinpath(root, entry:match("^" .. ("%S+ "):rep(8) .. "(.*)$"))] = x == "." and "unstaged"
+          local hashes, name = entry:match("^" .. ("%S+ "):rep(6) .. "(%S+ %S+) (.*)$")
+          versions[vim.fs.joinpath(root, name)] = hashes
+          out[vim.fs.joinpath(root, name)] = x == "." and "unstaged"
             or y == "." and "staged"
             or "partial"
         end
       end
-      cb(out)
+      cb(out, versions)
     end))
   end))
 end
@@ -133,6 +136,75 @@ function M.set_staged(path, stage, cb)
       next_index_job()
       cb(res.code ~= 0 and vim.trim(res.stderr or "git failed") or nil)
     end))
+  end
+  next_index_job()
+end
+
+-- Text as a list of lines that keep their line endings, so mixed endings and a missing last newline survive.
+local function raw_lines(text)
+  local out = {}
+  for line in text:gmatch("[^\n]*\n?") do
+    if line ~= "" then
+      out[#out + 1] = line
+    end
+  end
+  return out
+end
+
+---Stage or unstage one chunk of a tracked, saved file. Only the index changes.
+---@param path string absolute
+---@param start integer 0-based first row of the chunk in the file
+---@param count integer
+---@param stage boolean
+---@param cb fun(err: string?)
+function M.set_chunk_staged(path, start, count, stage, cb)
+  index_jobs[#index_jobs + 1] = function()
+    local co
+    local function run(cmd, cwd, stdin)
+      vim.system(cmd, { cwd = cwd, stdin = stdin }, vim.schedule_wrap(function(res)
+        coroutine.resume(co, res)
+      end))
+      local res = coroutine.yield()
+      if res.code ~= 0 then
+        error(vim.trim(res.stderr or "git failed"), 0)
+      end
+      return res.stdout
+    end
+    local function work()
+      local dir = vim.fs.dirname(path)
+      local root = run({ "git", "rev-parse", "--show-toplevel" }, dir):gsub("\n$", "")
+      local entry = run({ "git", "--literal-pathspecs", "ls-files", "-s", "-z", "--full-name", "--", path }, dir)
+      local mode, sha, conflict, name = entry:match("^(%d+) (%x+) (%d)\t([^%z]+)")
+      if not mode or conflict ~= "0" or mode:sub(1, 3) ~= "100" then
+        error("this file can only be staged whole, from its file name", 0)
+      end
+      local index = run({ "git", "cat-file", "--filters", ":" .. name }, root)
+      local function store(text)
+        return (run({ "git", "hash-object", "-w", "--stdin", "--path", name }, root, text):gsub("%s+$", ""))
+      end
+      -- Filters such as line-ending conversion must give back the same file, or lines outside the chunk change too.
+      if store(index) ~= sha then
+        error("git converts this file in a way that doesn't round-trip; stage it whole, from its file name", 0)
+      end
+      local head = run({ "git", "cat-file", "--filters", "HEAD:" .. name }, root)
+      local f = assert(io.open(path, "rb"))
+      local file = f:read("*a")
+      f:close()
+      local new = require("multibuffer-git.diff").move_chunk(
+        raw_lines(head), raw_lines(index), raw_lines(file), start, count, stage
+      )
+      if new then
+        local blob = store(table.concat(new))
+        run({ "git", "update-index", "--cacheinfo", mode .. "," .. blob .. "," .. name }, root)
+      end
+    end
+    co = coroutine.create(function()
+      local ok, err = pcall(work)
+      index_busy = false
+      next_index_job()
+      cb(not ok and tostring(err) or nil)
+    end)
+    coroutine.resume(co)
   end
   next_index_job()
 end

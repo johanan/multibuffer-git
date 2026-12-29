@@ -28,6 +28,12 @@ function M.setup_highlights()
     MultibufferGitAddWord = { bg = blend(green, bg, 0.5), ctermbg = 28 },
     MultibufferGitDelete = { bg = blend(red, bg, 0.2), ctermbg = 52 },
     MultibufferGitDeleteWord = { bg = blend(red, bg, 0.5), ctermbg = 88 },
+    MultibufferGitAddStaged = { bg = blend(green, bg, 0.07), ctermbg = 22 },
+    MultibufferGitAddWordStaged = { bg = blend(green, bg, 0.16), ctermbg = 22 },
+    MultibufferGitDeleteStaged = { bg = blend(red, bg, 0.07), ctermbg = 52 },
+    MultibufferGitDeleteWordStaged = { bg = blend(red, bg, 0.16), ctermbg = 52 },
+    MultibufferGitBar = { fg = green, ctermfg = 28 },
+    MultibufferGitBarStaged = { fg = blend(green, bg, 0.5), ctermfg = 22 },
     MultibufferGitHeader = { link = "Folded" },
     MultibufferGitFile = { link = "Title" },
     MultibufferGitDir = { link = "Comment" },
@@ -87,7 +93,8 @@ local function syntax(base, hunks, ft)
 end
 
 -- One deleted line as virtual text. Tabs are expanded by hand and the line is padded, so the color spans the window.
-local function virt_line(line, marks, words, tabstop)
+---@param suffix string "Staged" or ""
+local function virt_line(line, marks, words, tabstop, suffix)
   local cuts = { [0] = true, [#line] = true }
   for _, list in ipairs({ marks, words }) do
     for _, m in ipairs(list) do
@@ -100,7 +107,7 @@ local function virt_line(line, marks, words, tabstop)
   local chunks, col = {}, 0
   for i = 1, #at - 1 do
     local from, to = at[i], at[i + 1]
-    local hl = { "MultibufferGitDelete" }
+    local hl = { "MultibufferGitDelete" .. suffix }
     for _, m in ipairs(marks) do
       if m[1] <= from and m[2] >= to then
         hl[#hl + 1] = m[3]
@@ -108,7 +115,7 @@ local function virt_line(line, marks, words, tabstop)
     end
     for _, w in ipairs(words) do
       if w[1] <= from and w[2] >= to then
-        hl[#hl + 1] = "MultibufferGitDeleteWord"
+        hl[#hl + 1] = "MultibufferGitDeleteWord" .. suffix
       end
     end
     local text = line:sub(from + 1, to):gsub("[^\t]*\t?", function(part)
@@ -123,12 +130,15 @@ local function virt_line(line, marks, words, tabstop)
     end)
     chunks[#chunks + 1] = { text, hl }
   end
-  chunks[#chunks + 1] = { (" "):rep(math.max(vim.o.columns - col, 0) + vim.o.columns), "MultibufferGitDelete" }
+  chunks[#chunks + 1] = { (" "):rep(math.max(vim.o.columns - col, 0) + vim.o.columns), "MultibufferGitDelete" .. suffix }
   return chunks
 end
 
 ---@class mbgit.File
----@field base string[]
+---@field base string[] the version it is compared with
+---@field index string[] the staged version
+---@field head string[] the committed version
+---@field version string? identifies `index` and `head`
 ---@field tick integer?
 ---@field hunks mbgit.Hunk[]
 ---@field old_words table<integer, integer[][]>
@@ -149,6 +159,10 @@ local function update(src, file)
     new = {}
   end
   file.hunks = diff.hunks(file.base, new)
+  local unstaged, staged = diff.hunks(file.index, new), diff.hunks(file.head, file.index)
+  for _, h in ipairs(file.hunks) do
+    h.stage = diff.stage_of(h.new_start, h.new_count, unstaged, staged)
+  end
   file.old_words, file.new_words = {}, {}
   for _, h in ipairs(file.hunks) do
     -- Lines pair up only when the hunk replaces n lines with n lines.
@@ -165,20 +179,29 @@ end
 ---@param qbuf integer
 ---@param span quilt.Span
 ---@param file mbgit.File
+---@param view mbgit.View
 ---@return table[]? top deleted lines above the first row, for the header to include: Neovim doesn't promise an
 ---order between two marks with virtual lines on one row
-local function draw_span(qbuf, span, file)
+local function draw_span(qbuf, span, file, view)
   local first, stop = span.src_start, span.src_start + span.count
   local off = span.q_start - first
   local tabstop = vim.bo[qbuf].tabstop
   local top
   for _, h in ipairs(file.hunks) do
+    local suffix = h.stage == "staged" and "Staged" or ""
+    local shown = math.max(h.new_start, first)
+    if shown < math.min(h.new_start + math.max(h.new_count, 1), stop) then
+      view.chunks[#view.chunks + 1] = shown + off
+    elseif h.new_count == 0 and h.new_start == stop then
+      view.chunks[#view.chunks + 1] = stop - 1 + off
+    end
     for row = math.max(h.new_start, first), math.min(h.new_start + h.new_count, stop) - 1 do
-      api.nvim_buf_set_extmark(qbuf, M.ns, row + off, 0, { line_hl_group = "MultibufferGitAdd", strict = false })
+      api.nvim_buf_set_extmark(qbuf, M.ns, row + off, 0, { line_hl_group = "MultibufferGitAdd" .. suffix, strict = false })
+      view.bars[row + off] = suffix
       for _, w in ipairs(file.new_words[row] or {}) do
         api.nvim_buf_set_extmark(qbuf, M.ns, row + off, w[1], {
           end_col = w[2],
-          hl_group = "MultibufferGitAddWord",
+          hl_group = "MultibufferGitAddWord" .. suffix,
           priority = 150,
           strict = false,
         })
@@ -191,7 +214,7 @@ local function draw_span(qbuf, span, file)
       local virt = {}
       for row = h.old_start, h.old_start + h.old_count - 1 do
         virt[#virt + 1] =
-          virt_line(file.base[row + 1], file.syntax[row] or {}, file.old_words[row] or {}, tabstop)
+          virt_line(file.base[row + 1], file.syntax[row] or {}, file.old_words[row] or {}, tabstop, suffix)
       end
       if not at_end and h.new_start == first then
         top = virt
@@ -316,11 +339,12 @@ function M.draw(qbuf, spans, view)
       update(src, file)
     end
   end
+  view.chunks, view.bars = {}, {}
   local tops = {}
   for _, span in ipairs(spans) do
     local file = view.files[span.src]
     if file and span.count > 0 and api.nvim_buf_is_loaded(span.src) then
-      tops[span.id] = draw_span(qbuf, span, file)
+      tops[span.id] = draw_span(qbuf, span, file, view)
     end
   end
   draw_headers(qbuf, spans, view, tops)

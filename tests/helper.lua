@@ -63,7 +63,7 @@ local function state()
   return lua([[local ns = vim.api.nvim_create_namespace("multibuffer-git") local add, del, word = {}, {}, {}
     for _, m in ipairs(vim.api.nvim_buf_get_extmarks(0, ns, 0, -1, { details = true })) do
       local text = vim.api.nvim_buf_get_lines(0, m[2], m[2] + 1, false)[1]
-      if m[4].line_hl_group then add[#add + 1] = text end
+      if (m[4].line_hl_group or ""):find("MultibufferGitAdd", 1, true) then add[#add + 1] = text end
       if m[4].hl_group then word[#word + 1] = text:sub(m[3] + 1, m[4].end_col) end
     end
     for _, m in ipairs(vim.api.nvim_buf_get_extmarks(0, -1, 0, -1, { details = true, type = "virt_lines" })) do

@@ -15,10 +15,12 @@ end
 
 ---@param old string[]
 ---@param new string[]
+---@param raw boolean? lines carry their own line endings
 ---@return mbgit.Hunk[]
-function M.hunks(old, new)
+function M.hunks(old, new, raw)
   local out = {}
-  for _, h in ipairs(text_diff(join(old), join(new), { result_type = "indices", algorithm = "histogram" })) do
+  local text = raw and table.concat or join
+  for _, h in ipairs(text_diff(text(old), text(new), { result_type = "indices", algorithm = "histogram" })) do
     -- A side with no lines reports the line before the change, so it is already the 0-based row after it.
     out[#out + 1] = {
       old_start = h[2] > 0 and h[1] - 1 or h[1],
@@ -26,6 +28,70 @@ function M.hunks(old, new)
       new_start = h[4] > 0 and h[3] - 1 or h[3],
       new_count = h[4],
     }
+  end
+  return out
+end
+
+-- Whether two row ranges overlap. An empty range, where lines were deleted, also touches the rows next to it.
+local function touches(a, a_count, b, b_count)
+  if a_count == 0 or b_count == 0 then
+    return a <= b + b_count and b <= a + a_count
+  end
+  return a < b + b_count and b < a + a_count
+end
+
+---How a chunk of the file relates to the index.
+---@param start integer 0-based row in the file
+---@param count integer
+---@param unstaged mbgit.Hunk[] index -> file
+---@param staged mbgit.Hunk[] HEAD -> index
+---@return "unstaged"|"staged"|nil stage nil when the chunk is already committed
+---@return mbgit.Hunk[] hunks the unstaged or staged hunks that make it so
+function M.stage_of(start, count, unstaged, staged)
+  local hit, shift = {}, 0
+  for _, h in ipairs(unstaged) do
+    if touches(start, count, h.new_start, h.new_count) then
+      hit[#hit + 1] = h
+    elseif h.new_start < start then
+      shift = shift + h.old_count - h.new_count
+    end
+  end
+  if #hit > 0 then
+    return "unstaged", hit
+  end
+  for _, h in ipairs(staged) do
+    if touches(start + shift, count, h.new_start, h.new_count) then
+      hit[#hit + 1] = h
+    end
+  end
+  return #hit > 0 and "staged" or nil, hit
+end
+
+---Text of the index after staging or unstaging one chunk. Every list holds lines with their line endings.
+---@param head string[]
+---@param index string[]
+---@param file string[]
+---@param start integer 0-based row in the file
+---@param count integer
+---@param stage boolean
+---@return string[]? index nil when there is nothing to do
+function M.move_chunk(head, index, file, start, count, stage)
+  local state, hunks = M.stage_of(start, count, M.hunks(index, file, true), M.hunks(head, index, true))
+  if state ~= (stage and "unstaged" or "staged") then
+    return nil
+  end
+  local out = vim.list_slice(index)
+  for i = #hunks, 1, -1 do
+    local h = hunks[i]
+    -- Rows [at, at + n) of the index become rows [from, from + m) of the file or of HEAD.
+    local at, n, from, m, source = h.old_start, h.old_count, h.new_start, h.new_count, file
+    if not stage then
+      at, n, from, m, source = h.new_start, h.new_count, h.old_start, h.old_count, head
+    end
+    local tail = vim.list_slice(out, at + n + 1)
+    out = vim.list_slice(out, 1, at)
+    vim.list_extend(out, source, from + 1, from + m)
+    vim.list_extend(out, tail)
   end
   return out
 end
